@@ -10,4 +10,5 @@ jobs:
         with:
           persist-credentials: false
       - run: unzip -q 'ValueScope-Phone*.zip' -d phone
+      - run: sed -i "s/android-37'/android-37.0'/g" phone/action.yml
       - uses: ./phone
