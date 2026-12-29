@@ -1,0 +1,466 @@
+name: Deploy ValueScope Worker
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: valuescope-worker-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Update universe and deploy Worker
+    if: github.repository == 'hangyolk/-' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    env:
+      CI: "true"
+      EXPO_NO_TELEMETRY: "1"
+      WRANGLER_SEND_METRICS: "false"
+      WRANGLER_HIDE_BANNER: "true"
+      NO_COLOR: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Validate required secrets
+        shell: bash
+        env:
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
+          KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+          KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+          APP_TOKEN: ${{ secrets.APP_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+
+          node <<'NODE'
+          const required = [
+            "DART_API_KEY",
+            "KIS_APP_KEY",
+            "KIS_APP_SECRET",
+            "APP_TOKEN",
+            "CLOUDFLARE_API_TOKEN",
+            "CLOUDFLARE_ACCOUNT_ID"
+          ];
+
+          const missing = required.filter(
+            name => !process.env[name]?.trim()
+          );
+
+          if (missing.length) {
+            console.error(
+              "::error::GitHub Secrets 누락: " + missing.join(", ")
+            );
+            process.exit(1);
+          }
+
+          if (!/^[A-Za-z0-9_-]{32,128}$/.test(process.env.APP_TOKEN)) {
+            console.error(
+              "::error::APP_TOKEN은 영문, 숫자, 밑줄, 하이픈으로 구성된 32~128자여야 합니다."
+            );
+            process.exit(1);
+          }
+
+          console.log("필수 Secrets 설정 확인 완료");
+          NODE
+
+      - name: Extract ValueScope-Phone.zip
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -s ValueScope-Phone.zip
+          unzip -q ValueScope-Phone.zip -d phone
+
+          test -f phone/server/wrangler.jsonc
+          test -f phone/server/package-lock.json
+          test -f phone/server/src/worker.ts
+          test -f phone/mobile/package-lock.json
+          test -f phone/scripts/build-universe.mjs
+          test -f phone/scripts/universe.test.mjs
+          test -f phone/server/data/universe.json
+
+      - name: Install server dependencies
+        working-directory: phone/server
+        run: npm ci --include=dev --no-audit --no-fund
+
+      - name: Install mobile dependencies
+        working-directory: phone/mobile
+        run: npm ci --include=dev --no-audit --no-fund
+
+      - name: Test universe generator
+        working-directory: phone
+        run: node --test scripts/universe.test.mjs
+
+      - name: Update OpenDART and KIS universe
+        working-directory: phone
+        shell: bash
+        env:
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
+        run: |
+          set -euo pipefail
+
+          if ! node scripts/build-universe.mjs > /dev/null 2>&1; then
+            printf '%s\n' \
+              '::error::전 종목 매핑 갱신 실패. OpenDART 인증키, 호출 한도 및 KIS 종목 마스터 다운로드 상태를 확인하세요.'
+            exit 1
+          fi
+
+      - name: Validate updated universe
+        working-directory: phone
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          node <<'NODE'
+          const fs = require("node:fs");
+
+          const data = JSON.parse(
+            fs.readFileSync("server/data/universe.json", "utf8")
+          );
+
+          function fail(message) {
+            console.error("::error::" + message);
+            process.exit(1);
+          }
+
+          if (data.source !== "KIS+DART") {
+            fail("실제 OpenDART 갱신 결과가 아닙니다.");
+          }
+
+          if (!Array.isArray(data.rows)) {
+            fail("종목 인덱스 형식 오류");
+          }
+
+          const rows = data.rows;
+          const seen = new Set();
+          let kospi = 0;
+          let kosdaq = 0;
+          let mapped = 0;
+
+          for (const row of rows) {
+            if (!Array.isArray(row) || row.length < 6) {
+              fail("종목 데이터 스키마 오류");
+            }
+
+            const [code, name, market, corp] = row;
+
+            if (
+              typeof code !== "string" ||
+              !/^\d{6}$/.test(code) ||
+              seen.has(code)
+            ) {
+              fail("종목코드 형식 오류 또는 중복");
+            }
+
+            if (typeof name !== "string" || !name.trim()) {
+              fail("종목명 누락");
+            }
+
+            seen.add(code);
+
+            if (market === "KOSPI") {
+              kospi++;
+            } else if (market === "KOSDAQ") {
+              kosdaq++;
+            } else {
+              fail("지원하지 않는 시장 구분");
+            }
+
+            if (corp !== null) {
+              if (
+                typeof corp !== "string" ||
+                !/^\d{8}$/.test(corp)
+              ) {
+                fail("OpenDART 법인번호 형식 오류");
+              }
+              mapped++;
+            }
+          }
+
+          if (kospi < 650 || kosdaq < 1200) {
+            fail("시장별 종목 수가 안전 기준에 미달합니다.");
+          }
+
+          if (mapped < rows.length * 0.8) {
+            fail("OpenDART 법인번호 매핑률이 80% 미만입니다.");
+          }
+
+          const updated = Date.parse(data.asOf);
+
+          if (
+            !Number.isFinite(updated) ||
+            updated > Date.now() ||
+            Date.now() - updated > 3600000
+          ) {
+            fail("종목 인덱스 갱신 시각 오류");
+          }
+
+          const summary = [
+            "## 📊 전 종목 인덱스 갱신 완료",
+            "",
+            "| 항목 | 결과 |",
+            "|---|---:|",
+            `| 코스피 | ${kospi.toLocaleString()}개 |`,
+            `| 코스닥 | ${kosdaq.toLocaleString()}개 |`,
+            `| 전체 종목 | ${rows.length.toLocaleString()}개 |`,
+            `| 법인번호 연결 | ${mapped.toLocaleString()}개 |`,
+            `| 법인번호 미확인 | ${(rows.length - mapped).toLocaleString()}개 |`,
+            `| 매핑률 | ${(mapped / rows.length * 100).toFixed(2)}% |`,
+            `| 갱신 시각 | ${new Date(updated).toISOString()} |`,
+            ""
+          ].join("\n");
+
+          fs.appendFileSync(
+            process.env.GITHUB_STEP_SUMMARY,
+            summary + "\n"
+          );
+          NODE
+
+      - name: Server TypeScript check
+        working-directory: phone/server
+        run: npm run typecheck
+
+      - name: Server unit tests
+        working-directory: phone/server
+        run: npm test
+
+      - name: Mobile TypeScript check
+        working-directory: phone/mobile
+        run: npm run typecheck
+
+      - name: Mobile unit tests
+        working-directory: phone/mobile
+        run: npm test
+
+      - name: Wrangler deployment dry run
+        working-directory: phone/server
+        run: npx --no-install wrangler deploy --dry-run --outdir=dist
+
+      - name: Deploy Cloudflare Worker
+        id: deploy_worker
+        working-directory: phone/server
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          set +x
+
+          DEPLOY_LOG="$(mktemp)"
+          trap 'rm -f "$DEPLOY_LOG"' EXIT
+
+          if ! npx --no-install wrangler deploy > "$DEPLOY_LOG" 2>&1; then
+            printf '%s\n' \
+              '::error::Worker 배포 실패. Cloudflare API Token 권한, Account ID 및 workers.dev 설정을 확인하세요.'
+            exit 1
+          fi
+
+          node - "$DEPLOY_LOG" <<'NODE'
+          const fs = require("node:fs");
+
+          const log = fs.readFileSync(process.argv[2], "utf8");
+
+          const matches = log.match(
+            /https:\/\/[a-zA-Z0-9-]+\.[a-zA-Z0-9-]+\.workers\.dev\b/g
+          );
+
+          if (!matches?.length) {
+            console.error(
+              "::error::배포된 workers.dev 주소를 확인할 수 없습니다."
+            );
+            process.exit(1);
+          }
+
+          const url = matches[matches.length - 1];
+
+          fs.appendFileSync(
+            process.env.GITHUB_OUTPUT,
+            `worker_url=${url}\n`
+          );
+
+          fs.appendFileSync(
+            process.env.GITHUB_STEP_SUMMARY,
+            [
+              "## 🚀 Cloudflare Worker 배포 완료",
+              "",
+              `**Worker URL**  `,
+              `[${url}](${url})`,
+              "",
+              "앱의 LIVE 연결 화면에 위 주소를 입력하세요.",
+              "",
+              "APP_TOKEN은 GitHub Secrets에 등록한 값을 사용하세요.",
+              ""
+            ].join("\n") + "\n"
+          );
+          NODE
+
+      - name: Configure Cloudflare Worker Secrets
+        working-directory: phone/server
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
+          KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+          KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+          APP_TOKEN: ${{ secrets.APP_TOKEN }}
+        run: |
+          set -euo pipefail
+          set +x
+
+          for secret_name in APP_TOKEN DART_API_KEY KIS_APP_KEY KIS_APP_SECRET; do
+            if ! node -e 'process.stdout.write(process.env[process.argv[1]])' "$secret_name" \
+              | npx --no-install wrangler secret put "$secret_name" \
+                > /dev/null 2>&1; then
+
+              printf '::error::%s Worker Secret 등록 실패. Cloudflare 권한과 Worker 생성 상태를 확인하세요.\n' "$secret_name"
+              exit 1
+            fi
+
+            printf '%s 등록 완료\n' "$secret_name"
+          done
+
+      - name: Verify deployed Worker
+        shell: bash
+        env:
+          WORKER_URL: ${{ steps.deploy_worker.outputs.worker_url }}
+          APP_TOKEN: ${{ secrets.APP_TOKEN }}
+        run: |
+          set -euo pipefail
+          set +x
+
+          node --input-type=module <<'NODE'
+          import fs from "node:fs/promises";
+
+          const base = process.env.WORKER_URL;
+
+          if (!/^https:\/\/[a-zA-Z0-9-]+\.[a-zA-Z0-9-]+\.workers\.dev$/.test(base)) {
+            console.error("::error::Worker 주소 형식 오류");
+            process.exit(1);
+          }
+
+          async function verify() {
+            const options = {
+              redirect: "error",
+              signal: AbortSignal.timeout(10000)
+            };
+
+            const unauthorized = await fetch(
+              base + "/v1/health",
+              options
+            );
+
+            if (unauthorized.status !== 401) {
+              throw new Error("AUTH_CHECK");
+            }
+
+            const headers = {
+              "X-App-Token": process.env.APP_TOKEN
+            };
+
+            const health = await fetch(
+              base + "/v1/health",
+              {
+                headers,
+                redirect: "error",
+                signal: AbortSignal.timeout(10000)
+              }
+            );
+
+            if (!health.ok) {
+              throw new Error("HEALTH_CHECK");
+            }
+
+            const status = await health.json();
+
+            if (
+              status.status !== "ok" ||
+              status.upstreams?.dart?.configured !== true ||
+              status.upstreams?.kis?.configured !== true
+            ) {
+              throw new Error("CONFIG_CHECK");
+            }
+
+            const search = await fetch(
+              base + "/v1/universe/search?q=005930",
+              {
+                headers,
+                redirect: "error",
+                signal: AbortSignal.timeout(10000)
+              }
+            );
+
+            if (!search.ok) {
+              throw new Error("SEARCH_CHECK");
+            }
+
+            const result = await search.json();
+
+            if (
+              !Array.isArray(result.items) ||
+              !result.items.some(
+                item =>
+                  item.code === "005930" &&
+                  item.dartMapped === true
+              )
+            ) {
+              throw new Error("UNIVERSE_CHECK");
+            }
+          }
+
+          let success = false;
+
+          for (let attempt = 1; attempt <= 5; attempt++) {
+            try {
+              await verify();
+              success = true;
+              break;
+            } catch {
+              if (attempt < 5) {
+                await new Promise(resolve => setTimeout(resolve, 6000));
+              }
+            }
+          }
+
+          if (!success) {
+            console.error(
+              "::error::배포 후 인증·서버 상태·종목 검색 검증 실패. Worker 설정을 확인하세요."
+            );
+            process.exit(1);
+          }
+
+          await fs.appendFile(
+            process.env.GITHUB_STEP_SUMMARY,
+            [
+              "## ✅ 배포 후 검증 완료",
+              "",
+              "| 검증 항목 | 결과 |",
+              "|---|---|",
+              "| 서버 응답 | ✅ 정상 |",
+              "| 토큰 없는 요청 차단 | ✅ 401 |",
+              "| OpenDART Secret 설정 | ✅ 완료 |",
+              "| KIS Secrets 설정 | ✅ 완료 |",
+              "| 종목 검색 | ✅ 정상 |",
+              "| 삼성전자 법인번호 매핑 | ✅ 정상 |",
+              "",
+              "> KIS 실계정 시세 호출 및 실시간 시장 데이터는 별도 검증이 필요합니다.",
+              ""
+            ].join("\n")
+          );
+          NODE
