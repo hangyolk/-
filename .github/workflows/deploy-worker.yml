@@ -46,6 +46,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
+          set +x
 
           node <<'NODE'
           const required = [
@@ -94,6 +95,32 @@ jobs:
           test -f phone/scripts/universe.test.mjs
           test -f phone/server/data/universe.json
 
+      - name: Backup original universe
+        working-directory: phone
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cp server/data/universe.json \
+            "$RUNNER_TEMP/universe-original.json"
+
+          node <<'NODE'
+          const fs = require("node:fs");
+
+          const data = JSON.parse(
+            fs.readFileSync("server/data/universe.json", "utf8")
+          );
+
+          if (!Array.isArray(data.rows) || data.rows.length < 1800) {
+            console.error("::error::기본 종목 인덱스가 손상되었습니다.");
+            process.exit(1);
+          }
+
+          console.log(
+            `기본 종목 인덱스 백업 완료: ${data.rows.length.toLocaleString()}개`
+          );
+          NODE
+
       - name: Install server dependencies
         working-directory: phone/server
         run: npm ci --include=dev --no-audit --no-fund
@@ -107,20 +134,217 @@ jobs:
         run: node --test scripts/universe.test.mjs
 
       - name: Update OpenDART and KIS universe
+        id: update_universe
+        continue-on-error: true
+        timeout-minutes: 5
         working-directory: phone
         shell: bash
         env:
           DART_API_KEY: ${{ secrets.DART_API_KEY }}
         run: |
           set -euo pipefail
+          set +x
 
-          if ! node scripts/build-universe.mjs > /dev/null 2>&1; then
-            printf '%s\n' \
-              '::error::전 종목 매핑 갱신 실패. OpenDART 인증키, 호출 한도 및 KIS 종목 마스터 다운로드 상태를 확인하세요.'
-            exit 1
-          fi
+          DIAGNOSTIC_FILE="$RUNNER_TEMP/universe-diagnostics.mjs"
+          MASK_FILE="$RUNNER_TEMP/universe-mask.cjs"
+
+          cat > "$DIAGNOSTIC_FILE" <<'NODE'
+          const originalFetch = globalThis.fetch.bind(globalThis);
+
+          function safeUrl(input) {
+            try {
+              const raw =
+                typeof input === "string"
+                  ? input
+                  : input instanceof URL
+                    ? input.href
+                    : input.url;
+
+              const url = new URL(raw);
+
+              for (const key of [...url.searchParams.keys()]) {
+                if (/key|token|secret|auth|password/i.test(key)) {
+                  url.searchParams.set(key, "***");
+                }
+              }
+
+              url.username = "";
+              url.password = "";
+
+              return url.toString();
+            } catch {
+              return "[URL 확인 불가]";
+            }
+          }
+
+          globalThis.fetch = async function (input, options) {
+            const url = safeUrl(input);
+            const started = Date.now();
+
+            console.log(`[REQUEST] ${url}`);
+
+            try {
+              const response = await originalFetch(input, options);
+
+              const elapsed = Date.now() - started;
+              const contentType =
+                response.headers.get("content-type") || "unknown";
+              const contentLength =
+                response.headers.get("content-length") || "unknown";
+
+              console.log(
+                `[RESPONSE] HTTP ${response.status} ${response.statusText}`
+              );
+              console.log(`[URL] ${url}`);
+              console.log(`[CONTENT-TYPE] ${contentType}`);
+              console.log(`[CONTENT-LENGTH] ${contentLength}`);
+              console.log(`[ELAPSED] ${elapsed}ms`);
+
+              if (!response.ok) {
+                console.error(
+                  `[HTTP ERROR] ${response.status} ${response.statusText} | ${url}`
+                );
+              }
+
+              const originalArrayBuffer =
+                response.arrayBuffer.bind(response);
+
+              response.arrayBuffer = async function () {
+                const buffer = await originalArrayBuffer();
+                const bytes = new Uint8Array(buffer);
+
+                console.log(
+                  `[DOWNLOAD] ${bytes.byteLength.toLocaleString()} bytes | ${url}`
+                );
+
+                const isZip =
+                  bytes.length >= 4 &&
+                  bytes[0] === 0x50 &&
+                  bytes[1] === 0x4b;
+
+                if (!isZip) {
+                  console.error(
+                    `[INVALID ZIP] ZIP 파일이 아닌 응답을 수신했습니다. | ${url}`
+                  );
+
+                  const preview = new TextDecoder().decode(
+                    bytes.subarray(0, 8192)
+                  );
+
+                  const dartStatus =
+                    preview.match(/<status>\s*([^<]+)\s*<\/status>/i)?.[1];
+
+                  const dartMessage =
+                    preview.match(/<message>\s*([^<]+)\s*<\/message>/i)?.[1];
+
+                  if (dartStatus) {
+                    console.error(`[DART STATUS] ${dartStatus}`);
+                  }
+
+                  if (dartMessage) {
+                    console.error(`[DART MESSAGE] ${dartMessage}`);
+                  }
+
+                  if (/<!DOCTYPE html|<html/i.test(preview)) {
+                    console.error(
+                      "[RESPONSE TYPE] HTML 응답 감지. 접근 제한 또는 차단 페이지 가능성"
+                    );
+                  }
+
+                  try {
+                    const json = JSON.parse(preview);
+
+                    if (
+                      typeof json.status === "string" ||
+                      typeof json.status === "number"
+                    ) {
+                      console.error(`[API STATUS] ${json.status}`);
+                    }
+
+                    if (typeof json.message === "string") {
+                      console.error(`[API MESSAGE] ${json.message}`);
+                    }
+                  } catch {
+                    // JSON 형식이 아닌 응답
+                  }
+                }
+
+                return buffer;
+              };
+
+              return response;
+            } catch (error) {
+              console.error(`[NETWORK ERROR] ${url}`);
+              console.error(`[ERROR NAME] ${error?.name || "Unknown"}`);
+              console.error(`[ERROR MESSAGE] ${error?.message || "Unknown"}`);
+
+              if (error?.cause?.code) {
+                console.error(`[ERROR CODE] ${error.cause.code}`);
+              }
+
+              if (error?.cause?.message) {
+                console.error(`[ERROR CAUSE] ${error.cause.message}`);
+              }
+
+              throw error;
+            }
+          };
+          NODE
+
+          cat > "$MASK_FILE" <<'NODE'
+          const readline = require("node:readline");
+
+          const secret = process.env.DART_API_KEY;
+
+          if (!secret) {
+            process.stderr.write("DART_API_KEY 누락\n");
+            process.exit(1);
+          }
+
+          const masks = [
+            secret,
+            encodeURIComponent(secret),
+            new URLSearchParams({ value: secret })
+              .toString()
+              .slice("value=".length)
+          ];
+
+          const lines = readline.createInterface({
+            input: process.stdin,
+            crlfDelay: Infinity
+          });
+
+          lines.on("line", line => {
+            let safe = line;
+
+            for (const mask of masks) {
+              if (mask) {
+                safe = safe.split(mask).join("***");
+              }
+            }
+
+            safe = safe.replace(
+              /([?&](?:crtfc_key|api_key|apikey|access_token)=)[^&\s]*/gi,
+              "$1***"
+            );
+
+            safe = safe.replace(
+              /[\u0000-\u0008\u000b-\u001f\u007f]/g,
+              ""
+            );
+
+            process.stdout.write("[UNIVERSE] " + safe + "\n");
+          });
+          NODE
+
+          node --import "$DIAGNOSTIC_FILE" \
+            scripts/build-universe.mjs 2>&1 \
+            | node "$MASK_FILE"
 
       - name: Validate updated universe
+        id: validate_universe
+        if: steps.update_universe.outcome == 'success'
+        continue-on-error: true
         working-directory: phone
         shell: bash
         run: |
@@ -134,7 +358,7 @@ jobs:
           );
 
           function fail(message) {
-            console.error("::error::" + message);
+            console.error(message);
             process.exit(1);
           }
 
@@ -228,6 +452,106 @@ jobs:
           fs.appendFileSync(
             process.env.GITHUB_STEP_SUMMARY,
             summary + "\n"
+          );
+          NODE
+
+      - name: Restore bundled universe on update failure
+        if: steps.update_universe.outcome != 'success' || steps.validate_universe.outcome != 'success'
+        working-directory: phone
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          printf '%s\n' \
+            '::warning::전 종목 자동 갱신 또는 검증 실패. ZIP 기본 인덱스로 복원하고 Worker 배포를 계속합니다.'
+
+          cp "$RUNNER_TEMP/universe-original.json" \
+            server/data/universe.json
+
+          cmp "$RUNNER_TEMP/universe-original.json" \
+            server/data/universe.json
+
+          node <<'NODE'
+          const fs = require("node:fs");
+
+          const data = JSON.parse(
+            fs.readFileSync("server/data/universe.json", "utf8")
+          );
+
+          if (!Array.isArray(data.rows) || data.rows.length < 1800) {
+            console.error("::error::기본 종목 인덱스 복원 실패");
+            process.exit(1);
+          }
+
+          const seen = new Set();
+
+          for (const row of data.rows) {
+            if (
+              !Array.isArray(row) ||
+              row.length < 6 ||
+              typeof row[0] !== "string" ||
+              !/^\d{6}$/.test(row[0]) ||
+              seen.has(row[0]) ||
+              typeof row[1] !== "string" ||
+              !row[1].trim() ||
+              !["KOSPI", "KOSDAQ"].includes(row[2]) ||
+              (
+                row[3] !== null &&
+                (
+                  typeof row[3] !== "string" ||
+                  !/^\d{8}$/.test(row[3])
+                )
+              )
+            ) {
+              console.error("::error::기본 종목 인덱스 스키마 오류");
+              process.exit(1);
+            }
+
+            seen.add(row[0]);
+          }
+
+          const kospi = data.rows.filter(
+            row => row[2] === "KOSPI"
+          ).length;
+
+          const kosdaq = data.rows.filter(
+            row => row[2] === "KOSDAQ"
+          ).length;
+
+          const mapped = data.rows.filter(
+            row => row[3] !== null
+          ).length;
+
+          const summary = [
+            "## ⚠️ 기본 종목 인덱스로 배포",
+            "",
+            "OpenDART 또는 KIS 마스터 자동 갱신에 실패했습니다.",
+            "ZIP에 포함된 기존 인덱스를 복원했습니다.",
+            "",
+            "| 항목 | 결과 |",
+            "|---|---:|",
+            "| 인덱스 상태 | FALLBACK |",
+            `| 코스피 | ${kospi.toLocaleString()}개 |`,
+            `| 코스닥 | ${kosdaq.toLocaleString()}개 |`,
+            `| 전체 종목 | ${data.rows.length.toLocaleString()}개 |`,
+            `| 법인번호 연결 | ${mapped.toLocaleString()}개 |`,
+            `| 법인번호 미확인 | ${(data.rows.length - mapped).toLocaleString()}개 |`,
+            `| 매핑률 | ${(mapped / data.rows.length * 100).toFixed(2)}% |`,
+            `| 기본 인덱스 기준시각 | ${data.asOf || "미확인"} |`,
+            "",
+            "> 종목 검색과 KIS 시세 조회 경로는 유지됩니다.",
+            "> 법인번호 미연결 종목의 재무·공시는 미확인으로 유지됩니다.",
+            "> Update OpenDART and KIS universe 단계의 로그에서 실패 원인을 확인하세요.",
+            ""
+          ].join("\n");
+
+          fs.appendFileSync(
+            process.env.GITHUB_STEP_SUMMARY,
+            summary + "\n"
+          );
+
+          console.log(
+            `기본 인덱스 복원 완료: ${data.rows.length.toLocaleString()}개`
           );
           NODE
 
