@@ -1,0 +1,61 @@
+name: Refresh ValueScope DART snapshot
+
+on:
+  workflow_dispatch:
+  schedule:
+    # UTC, every day including KRX holidays. 07:30 and 16:45 KST.
+    - cron: "30 22 * * *"
+    - cron: "45 7 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: valuescope-dart-snapshot
+  cancel-in-progress: false
+
+jobs:
+  relay:
+    if: github.repository == 'hangyolk/-' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Checkout packaged release
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            ValueScope-Phone.zip
+          sparse-checkout-cone-mode: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Extract only the relay, locked dependencies and offline tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          unzip -q ValueScope-Phone.zip -d phone \
+            scripts/dart-snapshot.mjs scripts/dart-snapshot.test.mjs \
+            scripts/build-universe.mjs server/src/searchKey.ts \
+            server/package.json server/package-lock.json
+          npm ci --prefix phone/server --omit=dev --ignore-scripts --no-audit --no-fund --silent
+
+      - name: Test relay offline
+        working-directory: phone
+        run: node --test --test-isolation=none scripts/dart-snapshot.test.mjs
+
+      - name: Collect and sign public DART data
+        working-directory: phone
+        env:
+          WORKER_URL: ${{ vars.WORKER_URL }}
+          APP_TOKEN: ${{ secrets.APP_TOKEN }}
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +x
+          node scripts/dart-snapshot.mjs
