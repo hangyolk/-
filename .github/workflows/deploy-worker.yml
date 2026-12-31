@@ -42,6 +42,7 @@ jobs:
           node-version: "24"
 
       - name: Validate required secrets
+        id: secret_check
         shell: bash
         env:
           DART_API_KEY: ${{ secrets.DART_API_KEY }}
@@ -56,7 +57,6 @@ jobs:
 
           node <<'NODE'
           const required = [
-            "DART_API_KEY",
             "KIS_APP_KEY",
             "KIS_APP_SECRET",
             "APP_TOKEN",
@@ -82,6 +82,11 @@ jobs:
             process.exit(1);
           }
 
+          // The Worker may already have this optional build-time secret.
+          require("node:fs").appendFileSync(
+            process.env.GITHUB_OUTPUT,
+            "dart_present=" + Boolean(process.env.DART_API_KEY?.trim()) + "\n"
+          );
           console.log("필수 Secrets 설정 확인 완료");
           NODE
 
@@ -100,32 +105,8 @@ jobs:
           test -f phone/scripts/build-universe.mjs
           test -f phone/scripts/universe.test.mjs
           test -f phone/server/data/universe.json
-
-      - name: Backup original universe
-        working-directory: phone
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          cp server/data/universe.json \
-            "$RUNNER_TEMP/universe-original.json"
-
-          node <<'NODE'
-          const fs = require("node:fs");
-
-          const data = JSON.parse(
-            fs.readFileSync("server/data/universe.json", "utf8")
-          );
-
-          if (!Array.isArray(data.rows) || data.rows.length < 1800) {
-            console.error("::error::기본 종목 인덱스가 손상되었습니다.");
-            process.exit(1);
-          }
-
-          console.log(
-            `기본 종목 인덱스 백업 완료: ${data.rows.length.toLocaleString()}개`
-          );
-          NODE
+          test -f phone/server/data/sectorMaster.json
+          test -f phone/server/data/corpCodes.json
 
       - name: Install server dependencies
         working-directory: phone/server
@@ -137,430 +118,27 @@ jobs:
 
       - name: Test universe generator
         working-directory: phone
-        run: node --test scripts/universe.test.mjs
+        run: node --test --test-isolation=none scripts/*.test.mjs
 
+      # Checked-in build script validates the backup, emits ONE sanitized
+      # diagnostic and restores the KIS index + sectors on refresh failure.
+      # A corrupt bundle, failed rollback, or a failed test still stops deployment.
       - name: Update OpenDART and KIS universe
-        if: inputs.update_universe
         id: update_universe
-        continue-on-error: true
-        timeout-minutes: 5
+        timeout-minutes: 7
         working-directory: phone
         shell: bash
         env:
           DART_API_KEY: ${{ secrets.DART_API_KEY }}
+          UPDATE_UNIVERSE: ${{ inputs.update_universe }}
         run: |
           set -euo pipefail
           set +x
-
-          DIAGNOSTIC_FILE="$RUNNER_TEMP/universe-diagnostics.mjs"
-          MASK_FILE="$RUNNER_TEMP/universe-mask.cjs"
-
-          cat > "$DIAGNOSTIC_FILE" <<'NODE'
-          const originalFetch = globalThis.fetch.bind(globalThis);
-
-          function safeUrl(input) {
-            try {
-              const raw =
-                typeof input === "string"
-                  ? input
-                  : input instanceof URL
-                    ? input.href
-                    : input.url;
-
-              const url = new URL(raw);
-
-              for (const key of [...url.searchParams.keys()]) {
-                if (/key|token|secret|auth|password/i.test(key)) {
-                  url.searchParams.set(key, "***");
-                }
-              }
-
-              url.username = "";
-              url.password = "";
-
-              return url.toString();
-            } catch {
-              return "[URL 확인 불가]";
-            }
-          }
-
-          globalThis.fetch = async function (input, options) {
-            const url = safeUrl(input);
-            const started = Date.now();
-
-            console.log(`[REQUEST] ${url}`);
-
-            try {
-              const response = await originalFetch(input, options);
-
-              const elapsed = Date.now() - started;
-              const contentType =
-                response.headers.get("content-type") || "unknown";
-              const contentLength =
-                response.headers.get("content-length") || "unknown";
-
-              console.log(
-                `[RESPONSE] HTTP ${response.status} ${response.statusText}`
-              );
-              console.log(`[URL] ${url}`);
-              console.log(`[CONTENT-TYPE] ${contentType}`);
-              console.log(`[CONTENT-LENGTH] ${contentLength}`);
-              console.log(`[ELAPSED] ${elapsed}ms`);
-
-              if (!response.ok) {
-                console.error(
-                  `[HTTP ERROR] ${response.status} ${response.statusText} | ${url}`
-                );
-              }
-
-              const originalArrayBuffer =
-                response.arrayBuffer.bind(response);
-
-              response.arrayBuffer = async function () {
-                const buffer = await originalArrayBuffer();
-                const bytes = new Uint8Array(buffer);
-
-                console.log(
-                  `[DOWNLOAD] ${bytes.byteLength.toLocaleString()} bytes | ${url}`
-                );
-
-                const isZip =
-                  bytes.length >= 4 &&
-                  bytes[0] === 0x50 &&
-                  bytes[1] === 0x4b;
-
-                if (!isZip) {
-                  console.error(
-                    `[INVALID ZIP] ZIP 파일이 아닌 응답을 수신했습니다. | ${url}`
-                  );
-
-                  const preview = new TextDecoder().decode(
-                    bytes.subarray(0, 8192)
-                  );
-
-                  const dartStatus =
-                    preview.match(/<status>\s*([^<]+)\s*<\/status>/i)?.[1];
-
-                  const dartMessage =
-                    preview.match(/<message>\s*([^<]+)\s*<\/message>/i)?.[1];
-
-                  if (dartStatus) {
-                    console.error(`[DART STATUS] ${dartStatus}`);
-                  }
-
-                  if (dartMessage) {
-                    console.error(`[DART MESSAGE] ${dartMessage}`);
-                  }
-
-                  if (/<!DOCTYPE html|<html/i.test(preview)) {
-                    console.error(
-                      "[RESPONSE TYPE] HTML 응답 감지. 접근 제한 또는 차단 페이지 가능성"
-                    );
-                  }
-
-                  try {
-                    const json = JSON.parse(preview);
-
-                    if (
-                      typeof json.status === "string" ||
-                      typeof json.status === "number"
-                    ) {
-                      console.error(`[API STATUS] ${json.status}`);
-                    }
-
-                    if (typeof json.message === "string") {
-                      console.error(`[API MESSAGE] ${json.message}`);
-                    }
-                  } catch {
-                    // JSON 형식이 아닌 응답
-                  }
-                }
-
-                return buffer;
-              };
-
-              return response;
-            } catch (error) {
-              console.error(`[NETWORK ERROR] ${url}`);
-              console.error(`[ERROR NAME] ${error?.name || "Unknown"}`);
-              console.error(`[ERROR MESSAGE] ${error?.message || "Unknown"}`);
-
-              if (error?.cause?.code) {
-                console.error(`[ERROR CODE] ${error.cause.code}`);
-              }
-
-              if (error?.cause?.message) {
-                console.error(`[ERROR CAUSE] ${error.cause.message}`);
-              }
-
-              throw error;
-            }
-          };
-          NODE
-
-          cat > "$MASK_FILE" <<'NODE'
-          const readline = require("node:readline");
-
-          const secret = process.env.DART_API_KEY;
-
-          if (!secret) {
-            process.stderr.write("DART_API_KEY 누락\n");
-            process.exit(1);
-          }
-
-          const masks = [
-            secret,
-            encodeURIComponent(secret),
-            new URLSearchParams({ value: secret })
-              .toString()
-              .slice("value=".length)
-          ];
-
-          const lines = readline.createInterface({
-            input: process.stdin,
-            crlfDelay: Infinity
-          });
-
-          lines.on("line", line => {
-            let safe = line;
-
-            for (const mask of masks) {
-              if (mask) {
-                safe = safe.split(mask).join("***");
-              }
-            }
-
-            safe = safe.replace(
-              /([?&](?:crtfc_key|api_key|apikey|access_token)=)[^&\s]*/gi,
-              "$1***"
-            );
-
-            safe = safe.replace(
-              /[\u0000-\u0008\u000b-\u001f\u007f]/g,
-              ""
-            );
-
-            process.stdout.write("[UNIVERSE] " + safe + "\n");
-          });
-          NODE
-
-          node --import "$DIAGNOSTIC_FILE" \
-            scripts/build-universe.mjs 2>&1 \
-            | node "$MASK_FILE"
-
-      - name: Validate updated universe
-        id: validate_universe
-        if: steps.update_universe.outcome == 'success'
-        continue-on-error: true
-        working-directory: phone
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          node <<'NODE'
-          const fs = require("node:fs");
-
-          const data = JSON.parse(
-            fs.readFileSync("server/data/universe.json", "utf8")
-          );
-
-          function fail(message) {
-            console.error(message);
-            process.exit(1);
-          }
-
-          if (data.source !== "KIS+DART") {
-            fail("실제 OpenDART 갱신 결과가 아닙니다.");
-          }
-
-          if (!Array.isArray(data.rows)) {
-            fail("종목 인덱스 형식 오류");
-          }
-
-          const rows = data.rows;
-          const seen = new Set();
-          let kospi = 0;
-          let kosdaq = 0;
-          let mapped = 0;
-
-          for (const row of rows) {
-            if (!Array.isArray(row) || row.length < 6) {
-              fail("종목 데이터 스키마 오류");
-            }
-
-            const [code, name, market, corp] = row;
-
-            if (
-              typeof code !== "string" ||
-              !/^\d{6}$/.test(code) ||
-              seen.has(code)
-            ) {
-              fail("종목코드 형식 오류 또는 중복");
-            }
-
-            if (typeof name !== "string" || !name.trim()) {
-              fail("종목명 누락");
-            }
-
-            seen.add(code);
-
-            if (market === "KOSPI") {
-              kospi++;
-            } else if (market === "KOSDAQ") {
-              kosdaq++;
-            } else {
-              fail("지원하지 않는 시장 구분");
-            }
-
-            if (corp !== null) {
-              if (
-                typeof corp !== "string" ||
-                !/^\d{8}$/.test(corp)
-              ) {
-                fail("OpenDART 법인번호 형식 오류");
-              }
-              mapped++;
-            }
-          }
-
-          if (kospi < 650 || kosdaq < 1200) {
-            fail("시장별 종목 수가 안전 기준에 미달합니다.");
-          }
-
-          if (mapped < rows.length * 0.8) {
-            fail("OpenDART 법인번호 매핑률이 80% 미만입니다.");
-          }
-
-          const updated = Date.parse(data.asOf);
-
-          if (
-            !Number.isFinite(updated) ||
-            updated > Date.now() ||
-            Date.now() - updated > 3600000
-          ) {
-            fail("종목 인덱스 갱신 시각 오류");
-          }
-
-          const summary = [
-            "## 📊 전 종목 인덱스 갱신 완료",
-            "",
-            "| 항목 | 결과 |",
-            "|---|---:|",
-            `| 코스피 | ${kospi.toLocaleString()}개 |`,
-            `| 코스닥 | ${kosdaq.toLocaleString()}개 |`,
-            `| 전체 종목 | ${rows.length.toLocaleString()}개 |`,
-            `| 법인번호 연결 | ${mapped.toLocaleString()}개 |`,
-            `| 법인번호 미확인 | ${(rows.length - mapped).toLocaleString()}개 |`,
-            `| 매핑률 | ${(mapped / rows.length * 100).toFixed(2)}% |`,
-            `| 갱신 시각 | ${new Date(updated).toISOString()} |`,
-            ""
-          ].join("\n");
-
-          fs.appendFileSync(
-            process.env.GITHUB_STEP_SUMMARY,
-            summary + "\n"
-          );
-          NODE
-
-      - name: Restore bundled universe on update failure
-        if: inputs.update_universe && (steps.update_universe.outcome != 'success' || steps.validate_universe.outcome != 'success')
-        working-directory: phone
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          printf '%s\n' \
-            '::warning::전 종목 자동 갱신 또는 검증 실패. ZIP 기본 인덱스로 복원하고 Worker 배포를 계속합니다.'
-
-          cp "$RUNNER_TEMP/universe-original.json" \
-            server/data/universe.json
-
-          cmp "$RUNNER_TEMP/universe-original.json" \
-            server/data/universe.json
-
-          node <<'NODE'
-          const fs = require("node:fs");
-
-          const data = JSON.parse(
-            fs.readFileSync("server/data/universe.json", "utf8")
-          );
-
-          if (!Array.isArray(data.rows) || data.rows.length < 1800) {
-            console.error("::error::기본 종목 인덱스 복원 실패");
-            process.exit(1);
-          }
-
-          const seen = new Set();
-
-          for (const row of data.rows) {
-            if (
-              !Array.isArray(row) ||
-              row.length < 6 ||
-              typeof row[0] !== "string" ||
-              !/^\d{6}$/.test(row[0]) ||
-              seen.has(row[0]) ||
-              typeof row[1] !== "string" ||
-              !row[1].trim() ||
-              !["KOSPI", "KOSDAQ"].includes(row[2]) ||
-              (
-                row[3] !== null &&
-                (
-                  typeof row[3] !== "string" ||
-                  !/^\d{8}$/.test(row[3])
-                )
-              )
-            ) {
-              console.error("::error::기본 종목 인덱스 스키마 오류");
-              process.exit(1);
-            }
-
-            seen.add(row[0]);
-          }
-
-          const kospi = data.rows.filter(
-            row => row[2] === "KOSPI"
-          ).length;
-
-          const kosdaq = data.rows.filter(
-            row => row[2] === "KOSDAQ"
-          ).length;
-
-          const mapped = data.rows.filter(
-            row => row[3] !== null
-          ).length;
-
-          const summary = [
-            "## ⚠️ 기본 종목 인덱스로 배포",
-            "",
-            "OpenDART 또는 KIS 마스터 자동 갱신에 실패했습니다.",
-            "ZIP에 포함된 기존 인덱스를 복원했습니다.",
-            "",
-            "| 항목 | 결과 |",
-            "|---|---:|",
-            "| 인덱스 상태 | FALLBACK |",
-            `| 코스피 | ${kospi.toLocaleString()}개 |`,
-            `| 코스닥 | ${kosdaq.toLocaleString()}개 |`,
-            `| 전체 종목 | ${data.rows.length.toLocaleString()}개 |`,
-            `| 법인번호 연결 | ${mapped.toLocaleString()}개 |`,
-            `| 법인번호 미확인 | ${(data.rows.length - mapped).toLocaleString()}개 |`,
-            `| 매핑률 | ${(mapped / data.rows.length * 100).toFixed(2)}% |`,
-            `| 기본 인덱스 기준시각 | ${data.asOf || "미확인"} |`,
-            "",
-            "> 종목 검색과 KIS 시세 조회 경로는 유지됩니다.",
-            "> 법인번호 미연결 종목의 재무·공시는 미확인으로 유지됩니다.",
-            "> Update OpenDART and KIS universe 단계의 로그에서 실패 원인을 확인하세요.",
-            ""
-          ].join("\n");
-
-          fs.appendFileSync(
-            process.env.GITHUB_STEP_SUMMARY,
-            summary + "\n"
-          );
-
-          console.log(
-            `기본 인덱스 복원 완료: ${data.rows.length.toLocaleString()}개`
-          );
-          NODE
+          args=(--for-deploy)
+          if [[ "$UPDATE_UNIVERSE" != "true" ]]; then
+            args+=(--corp-only)
+          fi
+          node scripts/build-universe.mjs "${args[@]}"
 
       - name: Server TypeScript check
         working-directory: phone/server
@@ -656,6 +234,11 @@ jobs:
           set +x
 
           for secret_name in APP_TOKEN DART_API_KEY KIS_APP_KEY KIS_APP_SECRET; do
+            # Never clear an existing Worker secret when this repository
+            # does not supply it. The deployment script already reported it.
+            if [[ "$secret_name" == DART_API_KEY && -z "${DART_API_KEY//[[:space:]]/}" ]]; then
+              continue
+            fi
             if ! node -e 'process.stdout.write(process.env[process.argv[1]])' "$secret_name" \
               | npx --no-install wrangler secret put "$secret_name" \
                 > /dev/null 2>&1; then
@@ -671,6 +254,7 @@ jobs:
         shell: bash
         env:
           WORKER_URL: ${{ steps.deploy_worker.outputs.worker_url }}
+          DART_EXPECTED: ${{ steps.secret_check.outputs.dart_present }}
           APP_TOKEN: ${{ secrets.APP_TOKEN }}
         run: |
           set -euo pipefail
@@ -686,6 +270,7 @@ jobs:
             process.exit(1);
           }
 
+          let dartConfigured = false;
           async function verify() {
             const options = {
               redirect: "error",
@@ -720,9 +305,11 @@ jobs:
 
             const status = await health.json();
 
+            dartConfigured = status.upstreams?.dart?.configured;
             if (
-              status.status !== "ok" ||
-              status.upstreams?.dart?.configured !== true ||
+              typeof dartConfigured !== "boolean" ||
+              (process.env.DART_EXPECTED === "true" && !dartConfigured) ||
+              status.status !== (dartConfigured ? "ok" : "unconfigured") ||
               status.upstreams?.kis?.configured !== true
             ) {
               throw new Error("CONFIG_CHECK");
@@ -785,7 +372,9 @@ jobs:
               "|---|---|",
               "| 서버 응답 | ✅ 정상 |",
               "| 토큰 없는 요청 차단 | ✅ 401 |",
-              "| OpenDART Secret 설정 | ✅ 완료 |",
+              "| OpenDART Secret 설정 | " +
+                (dartConfigured ? "✅ 등록됨" : "미등록 · 공시 및 재무 확인 불가") +
+                " |",
               "| KIS Secrets 설정 | ✅ 완료 |",
               "| 종목 검색 | ✅ 정상 |",
               "| 삼성전자 법인번호 매핑 | ✅ 정상 |",
@@ -794,4 +383,31 @@ jobs:
               ""
             ].join("\n")
           );
+          NODE
+
+      - name: Report masked DART checks
+        shell: bash
+        working-directory: phone
+        env:
+          WORKER_URL: ${{ steps.deploy_worker.outputs.worker_url }}
+          APP_TOKEN: ${{ secrets.APP_TOKEN }}
+        run: |
+          set -euo pipefail
+          set +x
+          node --input-type=module <<'NODE'
+          import { appendFile } from "node:fs/promises";
+          import { summary } from "./scripts/dart-summary.mjs";
+          const base = process.env.WORKER_URL;
+          let line = "공시 상태를 확인하지 못했어요. 가치주 화면의 최근 응답을 확인해 주세요.";
+          try {
+            if (!/^https:\/\/[a-zA-Z0-9-]+\.[a-zA-Z0-9-]+\.workers\.dev$/.test(base)) throw Error();
+            const response = await fetch(base + "/v1/debug/dart", {
+              headers: { "X-App-Token": process.env.APP_TOKEN },
+              redirect: "error",
+              signal: AbortSignal.timeout(65000)
+            });
+            if (response.ok) line = summary(await response.json());
+            else line += " (HTTP " + response.status + ")";
+          } catch { /* keep the deployment and never print a raw response */ }
+          await appendFile(process.env.GITHUB_STEP_SUMMARY,"\n"+line+"\n");
           NODE
